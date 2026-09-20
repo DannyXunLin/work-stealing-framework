@@ -1,3 +1,24 @@
+// <<< 新增:依worker數取出CPU_MODE=variable的核心配置。
+//     原本只支援「單一清單取前wc個」(take(wc)),只能表達前綴式配置(如[7],[7,5],[7,5,3]...);
+//     但異質實驗要的是每個worker數都同時保有最快與最慢的worker(如2w=[5,1]、3w=[5,2,1]),
+//     不是前綴關係,因此新增以;分組的格式,第k組=k個worker時的配置。
+//     格式A(有;):"5;5,1;5,2,1;5,3,2,1;5,4,3,2,1"
+//     格式B(無;,舊格式相容):"7,5,3,2,1" → 取前wc個
+//     核心數個數與wc不符時直接error,避免cpuPerWorker[i]取到null。
+def variableCoresFor(String spec, int wc) {
+    def s = spec.trim()
+    def list
+    if (s.contains(';')) {
+        def groups = s.split(';')
+        if (wc > groups.size()) error "CPU_VARIABLE_CORES 只定義到 ${groups.size()}w,沒有 ${wc}w 的配置"
+        list = groups[wc - 1].split(',').collect { it.trim() }
+    } else {
+        list = s.split(',').collect { it.trim() }.take(wc)
+    }
+    if (list.size() != wc) error "CPU_VARIABLE_CORES 的 ${wc}w 配置有 ${list.size()} 個核心數(${list}),應為 ${wc} 個"
+    return list
+}
+
 pipeline {
     agent any
     parameters {
@@ -6,7 +27,7 @@ pipeline {
         string(name: 'SERIAL_WORKERS',   defaultValue: '1,2,3,4,5', description: '階段二(序列):lpt/spt 要跑的worker數清單,逗號分隔。留空則跳過階段二')
         string(name: 'CPU_MODE',          defaultValue: 'fixed', description: 'fixed=固定核心(用CPU_FIXED_CORES) | variable=每worker不同(用CPU_VARIABLE_CORES)')
         string(name: 'CPU_FIXED_CORES',   defaultValue: '2', description: 'CPU_MODE=fixed 時,每個worker的核心數')
-        string(name: 'CPU_VARIABLE_CORES',defaultValue: '7,5,3,2,1', description: 'CPU_MODE=variable 時,依worker編號分配的核心數(由大到小;8核VM建議最大設7留餘裕)')
+        string(name: 'CPU_VARIABLE_CORES',defaultValue: '5;5,1;5,2,1;5,3,2,1;5,4,3,2,1', description: 'CPU_MODE=variable 時的核心數。以;分組,第k組=k個worker時依worker編號分配的核心數(例 5;5,1;5,2,1;5,3,2,1;5,4,3,2,1)。無;時沿用舊格式:單一清單取前wc個')
         string(name: 'TASK_FILE', defaultValue: '/var/lib/jenkins/batch_tasks_bug1_real_10x.txt', description: '任務列表檔案路徑')
         booleanParam(name: 'CLEAN_REPORTS', defaultValue: true, description: '執行前清理舊報告(保證EMA只吃本次數據,建議維持勾選)')
         // <<< 新增:基準驗證的覆蓋率門檻(%)。健康跑預期=100;留 5% 容忍極少數耗時<1ms 被濾掉的 task。要嚴格全覆蓋設 100
@@ -24,6 +45,20 @@ pipeline {
                     // <<< 改:清理移到最前面只做一次,且清掉全部四個演算法的舊log(保證EMA乾淨)
                     def allAlgos = ['round-robin', 'random-dynamic', 'lpt-dynamic', 'spt-dynamic']
                     allAlgos.each { a -> sh "mkdir -p ${env.FRAMEWORK_PATH}/experiments/${a}" }
+                    // <<< 新增:variable模式在最前面一次檢查所有要跑的worker數都有正確配置(fail-fast),
+                    //     並印出每個worker數實際用的核心數,留在build log當紀錄。
+                    if (params.CPU_MODE == 'variable') {
+                        def allWcs = []
+                        [params.PARALLEL_WORKERS, params.SERIAL_WORKERS].each { p ->
+                            if (p?.trim()) {
+                                p.split(',').each { w ->
+                                    def n = w.trim().toInteger()
+                                    if (!allWcs.contains(n)) allWcs.add(n)
+                                }
+                            }
+                        }
+                        allWcs.each { n -> echo "🧮 CPU_MODE=variable ${n}w 核心配置:${variableCoresFor(params.CPU_VARIABLE_CORES, n)}" }
+                    }
                     if (params.CLEAN_REPORTS) {
                         allAlgos.each { a ->
                             sh "rm -rf ${env.FRAMEWORK_PATH}/experiments/${a}/* || true"
@@ -51,7 +86,6 @@ pipeline {
             when { expression { params.PARALLEL_WORKERS?.trim() } }
             steps {
                 script {
-                    def cpuVariableList = params.CPU_VARIABLE_CORES.split(',').collect { it.trim() }
                     def parallelAlgos = ['round-robin', 'random-dynamic']   // 還原:四支演算法統一CHUNK_SIZE=2後,基準兩支一起重跑
                     def wcs = params.PARALLEL_WORKERS.split(',').collect { it.trim().toInteger() }   // 不動:參數名稱沿用,僅內部執行方式改為序列
 
@@ -68,7 +102,7 @@ pipeline {
                         parallelAlgos.each { algoName ->
                             def groupTag = "${algoName}-${wc}w"
                             def cpuCores = (params.CPU_MODE == 'fixed') ? params.CPU_FIXED_CORES.trim() : null
-                            def cpuPerWorker = (params.CPU_MODE == 'variable') ? cpuVariableList.take(wc) : null
+                            def cpuPerWorker = (params.CPU_MODE == 'variable') ? variableCoresFor(params.CPU_VARIABLE_CORES, wc) : null
                             echo "🚀 [序列] ${algoName} (${wc}w, CPU_MODE=${params.CPU_MODE})"   // <<< 改:[並行]→[序列]反映實際執行方式
                             def algorithm = load "${env.FRAMEWORK_PATH}/algorithms/${algoName}.groovy"
                             long st = System.currentTimeMillis()
@@ -135,7 +169,6 @@ pipeline {
             when { expression { params.SERIAL_WORKERS?.trim() } }
             steps {
                 script {
-                    def cpuVariableList = params.CPU_VARIABLE_CORES.split(',').collect { it.trim() }
                     def serialAlgos = ['lpt-dynamic', 'spt-dynamic']   // 順序固定:lpt 先 spt 後
                     def wcs = params.SERIAL_WORKERS.split(',').collect { it.trim().toInteger() }
 
@@ -143,7 +176,7 @@ pipeline {
                         serialAlgos.each { algoName ->
                             echo "🚀 [序列] ${algoName} (${wc}w)"
                             def cpuCores = (params.CPU_MODE == 'fixed') ? params.CPU_FIXED_CORES.trim() : null
-                            def cpuPerWorker = (params.CPU_MODE == 'variable') ? cpuVariableList.take(wc) : null
+                            def cpuPerWorker = (params.CPU_MODE == 'variable') ? variableCoresFor(params.CPU_VARIABLE_CORES, wc) : null
                             def groupTag = "${algoName}-${wc}w"   // <<< 新增:抽出groupTag變數,等待邏輯需要用同一個值
                             def algorithm = load "${env.FRAMEWORK_PATH}/algorithms/${algoName}.groovy"
                             long st = System.currentTimeMillis()
