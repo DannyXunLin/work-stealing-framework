@@ -65,7 +65,7 @@ spec:
         topologyKey: "kubernetes.io/hostname"
   containers:
   - name: defects4j
-    image: 140.134.27.100:5000/defects4j-mixed-het:latest
+    image: 140.134.27.100:5000/defects4j-lang-bug1:latest
     imagePullPolicy: Always
     tty: true
     command: [cat]
